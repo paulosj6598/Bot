@@ -1,0 +1,1756 @@
+// ===============================
+// BOT DE TICKET AVANÇADO
+// Discord.js v14
+// ===============================
+
+const {
+  Client,
+  GatewayIntentBits,
+  Partials,
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  StringSelectMenuBuilder,
+  ChannelType,
+  EmbedBuilder,
+  PermissionsBitField,
+  REST,
+  Routes,
+  SlashCommandBuilder,
+  ModalBuilder,
+  TextInputBuilder,
+  TextInputStyle,
+  ActivityType,
+  Events,
+  UserSelectMenuBuilder
+} = require("discord.js");
+const { Pool } = require('pg');
+
+const fetch = require("node-fetch");
+const express = require('express');
+const app = express();
+
+app.get('/transcript/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const result = await pool.query('SELECT * FROM transcripts WHERE id = $1', [id]);
+    if (result.rows.length === 0) return res.status(404).send('Transcript não encontrado.');
+    
+    const transcript = result.rows[0];
+    const html = `
+      <html>
+        <head>
+          <title>Transcript - ${transcript.channel_name}</title>
+          <style>
+            body { font-family: sans-serif; background: #36393f; color: #dcddde; padding: 20px; }
+            .container { max-width: 800px; margin: 0 auto; background: #2f3136; padding: 20px; border-radius: 8px; }
+            pre { white-space: pre-wrap; word-wrap: break-word; }
+            h1 { color: #fff; }
+          </style>
+        </head>
+        <body>
+          <div class="container">
+            <h1>Transcript: ${transcript.channel_name}</h1>
+            <p>Gerado em: ${transcript.created_at.toLocaleString()}</p>
+            <hr>
+            <pre>${transcript.content}</pre>
+          </div>
+        </body>
+      </html>
+    `;
+    res.send(html);
+  } catch (err) {
+    res.status(500).send('Erro ao carregar transcript.');
+  }
+});
+
+app.listen(5000, '0.0.0.0', () => {
+  console.log('Web server para transcripts rodando na porta 5000');
+});
+
+const client = new Client({
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.MessageContent
+  ],
+  partials: [Partials.Channel]
+});
+
+const HF_TOKEN = process.env.HUGGINGFACE_TOKEN;
+
+const STAFF_ROLE_ID = process.env.STAFF_ROLE_ID;
+
+// ===============================
+// CONFIGURAÇÃO DO BANCO DE DADOS (PostgreSQL)
+// ===============================
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+});
+
+async function getGuildConfig(guildId) {
+  try {
+    const res = await pool.query('SELECT config FROM guild_configs WHERE guild_id = $1', [guildId]);
+    if (res.rows.length > 0) {
+      const config = res.rows[0].config;
+      // Garantir campos padrão
+      if (!config.ticket) config.ticket = { categoryId: null, channelParentId: null, mode: "select" };
+      if (!config.amb) config.amb = { title: "Central de Atendimento", description: "Selecione uma opção abaixo", banner: null, color: "Grey", options: [] };
+      if (!config.ticket_open) config.ticket_open = { title: "Central de Atendimento — Mídia Applications", description: "Olá, {user}! Seja bem-vindo(a) ao suporte da Mídia Applications.\n\n**<:emoji_17:1455018915829645384> Informações do Atendimento**\nUsuário: {user} ({user_id})\nData/Hora: {data_hora}\nAtendente: @Mídia Applications\n\nNossa Inteligência Artificial irá te atendender, por favor seja claro e direto em sua dúvida. Descreva com o máximo detalhes, e descreva as imagens que enviar\nNossa inteligência artificial está em fase de testes!", banner: null };
+      if (!config.ia) config.ia = { enabled: false };
+      if (!config.amb.color) config.amb.color = "Grey";
+      return config;
+    } else {
+      const defaultConfig = {
+        ticket: { categoryId: null, channelParentId: null, mode: "select" },
+        amb: { title: "Central de Atendimento", description: "Selecione uma opção abaixo", banner: null, color: "Grey", options: [] },
+        ticket_open: { title: "Central de Atendimento — Mídia Applications", description: "Olá, {user}! Seja bem-vindo(a) ao suporte da Mídia Applications.\n\n**<:emoji_17:1455018915829645384> Informações do Atendimento**\nUsuário: {user} ({user_id})\nData/Hora: {data_hora}\nAtendente: @Mídia Applications\n\nNossa Inteligência Artificial irá te atendender, por favor seja claro e direto em sua dúvida. Descreva com o máximo detalhes, e descreva as imagens que enviar\nNossa inteligência artificial está em fase de testes!", banner: null },
+        ia: { enabled: false }
+      };
+      await saveGuildConfig(guildId, defaultConfig);
+      return defaultConfig;
+    }
+  } catch (err) {
+    console.error('Erro ao buscar config do BD:', err);
+    return {
+      ticket: { categoryId: null, channelParentId: null, mode: "select" },
+      amb: { title: "Central de Atendimento", description: "Selecione uma opção abaixo", banner: null, color: "Grey", options: [] },
+      ia: { enabled: false }
+    };
+  }
+}
+
+async function saveGuildConfig(guildId, config) {
+  try {
+    await pool.query(
+      'INSERT INTO guild_configs (guild_id, config, updated_at) VALUES ($1, $2, CURRENT_TIMESTAMP) ON CONFLICT (guild_id) DO UPDATE SET config = $2, updated_at = CURRENT_TIMESTAMP',
+      [guildId, config]
+    );
+  } catch (err) {
+    console.error('Erro ao salvar config no BD:', err);
+  }
+}
+
+// Memória de estado dos tickets para IA inteligente
+const ticketEstado = new Map(); // channelId => estado
+
+// ================== INTELIGÊNCIA ARTIFICIAL ==================
+async function responderIA(message) {
+  try {
+    const response = await fetch(
+      "https://api-inference.huggingface.co/models/mistralai/Mistral-7B-Instruct-v0.2",
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${HF_TOKEN}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({ 
+          inputs: `<s>[INST] Você é um atendente de suporte prestativo. Responda de forma curta e natural em português.
+Pergunta do cliente: ${message.content} [/INST]`,
+          options: { wait_for_model: true }
+        })
+      }
+    );
+
+    if (!response.ok) {
+      const errorText = await response.text();
+      console.error("Erro HF:", errorText);
+      return null;
+    }
+
+    const data = await response.json();
+    console.log("HF Resposta Bruta:", JSON.stringify(data));
+    
+    let generatedText = null;
+    if (Array.isArray(data) && data[0]?.generated_text) {
+      generatedText = data[0].generated_text;
+    } else if (data.generated_text) {
+      generatedText = data.generated_text;
+    }
+
+    if (generatedText && generatedText.trim().length > 0) {
+      // O Mistral Instruct retorna o prompt junto, precisamos pegar só a resposta após o [/INST]
+      const parts = generatedText.split("[/INST]");
+      const finalResponse = parts[parts.length - 1].trim();
+      return finalResponse || null;
+    }
+    
+    return null;
+  } catch (err) {
+    console.error("Erro na Hugging Face:", err);
+    return null;
+  }
+}
+
+// ===============================
+// REGISTRO DE COMANDOS
+// ===============================
+const commands = [
+  new SlashCommandBuilder().setName('botconfig').setDescription('Configurações internas do bot (Avatar, Nick, etc)'),
+  new SlashCommandBuilder().setName('setarticket').setDescription('Configura o sistema e envia a mensagem'),
+  new SlashCommandBuilder().setName('configamb').setDescription('Configura a Embed e o Modo'),
+  new SlashCommandBuilder().setName('ia').setDescription('Ativar ou desativar IA automática nos tickets'),
+  new SlashCommandBuilder().setName('perm').setDescription('Gerenciar permissões de quem pode configurar o bot'),
+  new SlashCommandBuilder().setName('logs').setDescription('Configurar canais de logs'),
+  new SlashCommandBuilder().setName('paineldono').setDescription('Painel restrito ao desenvolvedor principal'),
+].map(command => command.toJSON());
+
+client.once("ready", async () => {
+  console.log(`🤖 Logado como ${client.user.tag}`);
+  const rest = new REST({ version: '10' }).setToken(process.env.DISCORD_TOKEN);
+  try {
+    await rest.put(Routes.applicationCommands(client.user.id), { body: commands });
+    console.log('Comandos registrados!');
+  } catch (error) {
+    console.error(error);
+  }
+});
+
+// ===============================
+// SLASH COMMANDS
+// ===============================
+async function isAuthorized(interaction) {
+  if (interaction.user.id === interaction.guild.ownerId) return true;
+  const res = await pool.query('SELECT authorized_users FROM guild_configs WHERE guild_id = $1', [interaction.guildId]);
+  const users = res.rows[0]?.authorized_users || [];
+  return users.includes(interaction.user.id);
+}
+
+client.on("guildCreate", async (guild) => {
+  const MEU_ID = "1194815894027771905";
+  const owner = await guild.fetchOwner();
+  
+  const notifyEmbed = new EmbedBuilder()
+    .setTitle("🆕 Novo Servidor Detectado")
+    .addFields(
+      { name: "Nome", value: guild.name, inline: true },
+      { name: "ID", value: guild.id, inline: true },
+      { name: "Dono", value: `${owner.user.tag} (${owner.id})`, inline: false },
+      { name: "Status", value: "❌ NÃO VALIDADO", inline: true }
+    )
+    .setColor("Red")
+    .setTimestamp();
+
+  const developer = await client.users.fetch(MEU_ID).catch(() => null);
+  if (developer) developer.send({ embeds: [notifyEmbed] }).catch(() => {});
+  
+  // Garantir registro no banco
+  await pool.query('INSERT INTO guild_configs (guild_id, status) VALUES ($1, $2) ON CONFLICT (guild_id) DO UPDATE SET status = EXCLUDED.status', [guild.id, 'NAO_VALIDADO']);
+});
+
+client.on("interactionCreate", async (interaction) => {
+  const isDonoGlobal = interaction.user.id === "1194815894027771905";
+
+  const guildConfigDb = await pool.query('SELECT status, expires_at FROM guild_configs WHERE guild_id = $1', [interaction.guildId]);
+  let status = guildConfigDb.rows[0]?.status || 'NAO_VALIDADO';
+  const expiresAt = guildConfigDb.rows[0]?.expires_at;
+
+  // Verificação de expiração em tempo real na interação
+  if (status === 'ATIVO' && expiresAt && new Date() > new Date(expiresAt)) {
+    status = 'EXPIRADO';
+    await pool.query('UPDATE guild_configs SET status = $1 WHERE guild_id = $2', ['EXPIRADO', interaction.guildId]);
+  }
+
+  // BLOQUEIO GLOBAL: Se não estiver ATIVO e não for o dono global
+  if (status !== 'ATIVO' && !isDonoGlobal) {
+    if (interaction.isRepliable()) {
+      let title = "⏰ Plano Expirado / Não Validado";
+      let description = "O período de uso deste bot neste servidor foi encerrado ou ainda não foi validado.\n\nPara continuar utilizando todas as funcionalidades, entre em contato com o desenvolvedor para renovar o plano.";
+
+      if (status === 'PAUSADO') {
+        title = "⏸️ Bot Pausado";
+        description = "Este bot está pausado ou em atualização no momento.\n\nEntre em contato via WhatsApp com o desenvolvedor: **65 99224-2622**";
+      }
+
+      const blockEmbed = new EmbedBuilder()
+        .setTitle(title)
+        .setDescription(description)
+        .setColor("Red");
+
+      // Se for um comando, responde com reply. Se for um botão/select, responde com update ou reply
+      if (interaction.isChatInputCommand()) {
+        return interaction.reply({ embeds: [blockEmbed], flags: [1 << 6] }).catch(() => {});
+      } else {
+        // Para componentes (botões/menus), usamos update para substituir a mensagem ou reply se for efêmero
+        return interaction.reply({ embeds: [blockEmbed], flags: [1 << 6] }).catch(async () => {
+             return interaction.editReply({ embeds: [blockEmbed], components: [] }).catch(() => {});
+        });
+      }
+    }
+    return;
+  }
+
+  const guildConfig = await getGuildConfig(interaction.guildId);
+
+  const adminCommands = ["configamb", "ia", "setarticket", "botconfig"];
+  if (adminCommands.includes(interaction.commandName)) {
+    if (!(await isAuthorized(interaction))) {
+      return interaction.reply({ content: "❌ Você não tem permissão para usar este comando.", flags: [1 << 6] });
+    }
+  }
+
+    if (interaction.commandName === "paineldono") {
+      const MEU_ID = "1194815894027771905";
+      if (interaction.user.id !== MEU_ID) {
+        return interaction.reply({ content: "❌ Este comando é restrito ao desenvolvedor principal.", flags: [1 << 6] });
+      }
+
+      const row1 = new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId("dono_listar_servers").setLabel("Servers").setStyle(ButtonStyle.Primary).setEmoji("🌐"),
+        new ButtonBuilder().setCustomId("dono_validacao_server").setLabel("Validar").setStyle(ButtonStyle.Success).setEmoji("✅"),
+        new ButtonBuilder().setCustomId("dono_reativar_server").setLabel("Reativar").setStyle(ButtonStyle.Primary).setEmoji("🔄"),
+        new ButtonBuilder().setCustomId("dono_pausar_bot").setLabel("Pausar").setStyle(ButtonStyle.Secondary).setEmoji("⏸️"),
+        new ButtonBuilder().setCustomId("dono_despausar_bot").setLabel("Despausar").setStyle(ButtonStyle.Success).setEmoji("▶️")
+      );
+
+      const row2 = new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId("dono_remover_bot").setLabel("Remover").setStyle(ButtonStyle.Danger).setEmoji("🚪")
+      );
+
+      const dbStats = await pool.query("SELECT COUNT(*) as total FROM guild_configs WHERE status = 'ATIVO'");
+      const ativos = dbStats.rows[0].total;
+
+      const guildConfig = await pool.query("SELECT expires_at FROM guild_configs WHERE guild_id = $1", [interaction.guild.id]);
+      let expInfo = "Não validado";
+      if (guildConfig.rows.length > 0 && guildConfig.rows[0].expires_at) {
+        const diff = new Date(guildConfig.rows[0].expires_at) - new Date();
+        const days = Math.ceil(diff / (1000 * 60 * 60 * 24));
+        expInfo = days > 0 ? `${days} dias` : "Expirado";
+      }
+
+      const embed = new EmbedBuilder()
+        .setTitle("👑 Painel de Controle Supremo")
+        .setDescription("Bem-vindo, Dono. Aqui estão suas ferramentas de gerenciamento global.")
+        .addFields(
+          { name: "📊 Estatísticas", value: `Servidores: ${client.guilds.cache.size}\nAtivos: ${ativos}`, inline: true },
+          { name: "⚙️ Sistema", value: "Banco de Dados: Online\nIA Engine: Mistral-7B", inline: true },
+          { name: "⏳ Expiração (Deste Servidor)", value: expInfo, inline: false }
+        )
+        .setColor("Gold")
+        .setTimestamp();
+
+      return interaction.reply({ embeds: [embed], components: [row1, row2], flags: [1 << 6] });
+    }
+
+  if (interaction.commandName === "logs") {
+    if (!(await isAuthorized(interaction))) {
+      return interaction.reply({ content: "❌ Você não tem permissão para usar este comando.", flags: [1 << 6] });
+    }
+
+    const embed = new EmbedBuilder()
+      .setTitle("📊 Configuração de Logs")
+      .setDescription("Escolha qual canal de logs você deseja configurar:")
+      .setColor("Grey");
+
+    const row = new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId("config_log_channel_ticket")
+        .setLabel("Logs de Tickets")
+        .setStyle(ButtonStyle.Secondary),
+      new ButtonBuilder()
+        .setCustomId("config_log_channel_transcript")
+        .setLabel("Logs de Transcripts")
+        .setStyle(ButtonStyle.Secondary)
+    );
+
+    return interaction.reply({ embeds: [embed], components: [row], flags: [1 << 6] });
+  }
+
+  if (interaction.commandName === "perm") {
+    if (interaction.user.id !== interaction.guild.ownerId) {
+      return interaction.reply({ content: "❌ Apenas o dono do servidor pode usar este comando.", flags: [1 << 6] });
+    }
+
+    const embed = new EmbedBuilder()
+      .setTitle("🔐 Gerenciamento de Permissões")
+      .setDescription("Escolha uma opção abaixo para gerenciar quem pode configurar o bot.")
+      .setColor("Blue");
+
+    const row = new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId("add_perm").setLabel("Permissão Máxima").setStyle(ButtonStyle.Secondary),
+      new ButtonBuilder().setCustomId("remove_perm").setLabel("Remover Permissão").setStyle(ButtonStyle.Secondary),
+      new ButtonBuilder().setCustomId("list_perm").setLabel("Listar Autorizados").setStyle(ButtonStyle.Secondary)
+    );
+
+    return interaction.reply({ embeds: [embed], components: [row], flags: [1 << 6] });
+  }
+
+  if (interaction.commandName === "configamb") {
+    return sendConfigPanel(interaction);
+  }
+
+  if (interaction.commandName === "ia") {
+    if (!interaction.member.permissions.has(PermissionsBitField.Flags.Administrator)) {
+      return interaction.reply({
+        content: "❌ Apenas administradores podem usar este comando.",
+        flags: [1 << 6]
+      });
+    }
+
+    const config = await getGuildConfig(interaction.guildId);
+
+    const embed = new EmbedBuilder()
+      .setTitle("🤖 Sistema de IA")
+      .setDescription(
+        `Status atual: **${config.ia.enabled ? "Ativada 🟢" : "Desativada 🔴"}**`
+      )
+      .setColor(config.ia.enabled ? 0x00ff00 : 0xff0000);
+
+    const row = new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId("ia_on")
+        .setLabel("Ativar IA")
+        .setStyle(ButtonStyle.Secondary),
+      new ButtonBuilder()
+        .setCustomId("ia_off")
+        .setLabel("Desativar IA")
+        .setStyle(ButtonStyle.Secondary)
+    );
+
+    await interaction.reply({
+      embeds: [embed],
+      components: [row],
+      flags: [1 << 6]
+    });
+    return;
+  }
+
+  if (interaction.commandName === "setarticket") {
+    const categories = interaction.guild.channels.cache
+      .filter(c => c.type === ChannelType.GuildCategory)
+      .map(c => ({ label: c.name.slice(0, 100), value: c.id }));
+
+    if (categories.length === 0) {
+      const errorEmbed = new EmbedBuilder().setDescription("Nenhuma categoria encontrada.").setColor("Red");
+      return interaction.reply({ embeds: [errorEmbed], flags: [1 << 6] });
+    }
+
+    const row = new ActionRowBuilder().addComponents(
+      new StringSelectMenuBuilder()
+        .setCustomId("select_category")
+        .setPlaceholder("1º Passo: Categoria dos tickets")
+        .addOptions(categories.slice(0, 25))
+    );
+
+    const setupEmbed = new EmbedBuilder()
+      .setTitle("🛠️ Configuração do Ticket")
+      .setDescription("Selecione a categoria onde os canais de ticket serão criados.")
+      .setColor("Blue");
+
+    return interaction.reply({ embeds: [setupEmbed], components: [row], flags: [1 << 6] });
+  }
+
+  if (interaction.commandName === "botconfig") {
+    const embed = new EmbedBuilder()
+      .setTitle("<:emoji_17:1455018915829645384> Configuração de Nome")
+      .setDescription("Clique no botão abaixo para alterar o nome do bot neste servidor.")
+      .setColor("Grey");
+
+    const row = new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId("edit_bot_name").setLabel("Mudar Nome").setStyle(ButtonStyle.Secondary)
+    );
+
+    return interaction.reply({ embeds: [embed], components: [row], flags: [1 << 6] });
+  }
+});
+
+// Painel de Configuração
+async function sendConfigPanel(interaction, update = false) {
+  const guildConfig = await getGuildConfig(interaction.guildId);
+  const optionsText = guildConfig.amb.options.length > 0 
+    ? guildConfig.amb.options.map(o => `${o.emoji || "🎫"} ${o.label}`).join("\n") 
+    : "Nenhuma opção configurada";
+
+  const embed = new EmbedBuilder()
+    .setTitle("<:emoji_17:1455018915829645384> Painel de Configuração")
+    .setDescription(`**Título:** ${guildConfig.amb.title}\n**Descrição:** ${guildConfig.amb.description}\n**Banner:** ${guildConfig.amb.banner || "Nenhum"}\n**Cor:** ${guildConfig.amb.color}\n**Modo Atual:** ${guildConfig.ticket.mode === "button" ? "🔘 Botão" : "📋 Menu (Select)"}\n\n**Opções:**\n${optionsText}`)
+    .setColor("Grey");
+
+  const row1 = new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId("edit_title").setLabel("Título").setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder().setCustomId("edit_desc").setLabel("Descrição").setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder().setCustomId("edit_banner").setLabel("Banner").setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder().setCustomId("edit_color").setLabel("Cor").setStyle(ButtonStyle.Secondary)
+  );
+
+  const row2 = new ActionRowBuilder();
+  row2.addComponents(
+    new ButtonBuilder()
+      .setCustomId("toggle_mode")
+      .setLabel(guildConfig.ticket.mode === "button" ? "Mudar para Select" : "Mudar para Botão")
+      .setStyle(ButtonStyle.Secondary)
+  );
+
+  const row3 = new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId("edit_ticket_open_title").setLabel("Título Ticket Aberto").setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder().setCustomId("edit_ticket_open_desc").setLabel("Desc. Ticket Aberto").setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder().setCustomId("edit_ticket_open_banner").setLabel("Banner Ticket Aberto").setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder().setCustomId("edit_service_hours").setLabel("Horário Atendimento").setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder().setCustomId("edit_feedback_channel").setLabel("Canal Feedback").setStyle(ButtonStyle.Secondary)
+  );
+
+  if (guildConfig.ticket.mode === "select") {
+    row2.addComponents(
+      new ButtonBuilder().setCustomId("add_option").setLabel("➕ Add Funções").setStyle(ButtonStyle.Secondary),
+      new ButtonBuilder().setCustomId("remove_option_panel").setLabel("🗑️ Remover").setStyle(ButtonStyle.Secondary)
+    );
+  }
+
+  const data = { embeds: [embed], components: [row1, row2, row3], flags: [1 << 6] };
+  if (update) return interaction.update(data);
+  return interaction.reply(data);
+}
+
+// ===============================
+// INTERAÇÕES
+// ===============================
+client.on("interactionCreate", async (interaction) => {
+  if (interaction.isUserSelectMenu()) {
+    if (interaction.customId === "select_log_channel_ticket") {
+      if (!(await isAuthorized(interaction))) return interaction.update({ content: "❌ Sem permissão.", components: [], flags: [1 << 6] });
+      const channelId = interaction.values[0];
+      await pool.query('UPDATE guild_configs SET log_channel_id = $1 WHERE guild_id = $2', [channelId, interaction.guildId]);
+      return interaction.update({ content: `✅ Canal de logs de tickets configurado para <#${channelId}>!`, components: [], flags: [1 << 6] });
+    }
+    if (interaction.customId === "select_log_channel_transcript") {
+      if (!(await isAuthorized(interaction))) return interaction.update({ content: "❌ Sem permissão.", components: [], flags: [1 << 6] });
+      const channelId = interaction.values[0];
+      await pool.query('UPDATE guild_configs SET transcript_log_channel_id = $1 WHERE guild_id = $2', [channelId, interaction.guildId]);
+      return interaction.update({ content: `✅ Canal de logs de transcripts configurado para <#${channelId}>!`, components: [], flags: [1 << 6] });
+    }
+    if (interaction.customId === "select_add_perm") {
+      if (interaction.user.id !== interaction.guild.ownerId) return interaction.reply({ content: "❌ Apenas o dono pode fazer isso.", flags: [1 << 6] });
+      const targetUser = interaction.users.first();
+      await pool.query('UPDATE guild_configs SET authorized_users = array_append(authorized_users, $1) WHERE guild_id = $2 AND NOT ($1 = ANY(authorized_users))', [targetUser.id, interaction.guildId]);
+      return interaction.reply({ content: `✅ ${targetUser} agora tem permissão máxima para usar comandos e alterar configurações!`, flags: [1 << 6] });
+    }
+    if (interaction.customId === "select_remove_perm") {
+      if (interaction.user.id !== interaction.guild.ownerId) return interaction.reply({ content: "❌ Apenas o dono pode fazer isso.", flags: [1 << 6] });
+      const targetUser = interaction.users.first();
+      await pool.query('UPDATE guild_configs SET authorized_users = array_remove(authorized_users, $1) WHERE guild_id = $2', [targetUser.id, interaction.guildId]);
+      return interaction.reply({ content: `✅ Permissão de ${targetUser} removida.`, flags: [1 << 6] });
+    }
+    if (interaction.customId === "select_add_user") {
+      const targetUser = interaction.users.first();
+      await interaction.channel.permissionOverwrites.edit(targetUser.id, { ViewChannel: true, SendMessages: true, AttachFiles: true });
+      await targetUser.send({ content: `<:emoji_19:1456415151614984426> | Você foi adicionado ao ticket **${interaction.channel.name}**.` }).catch(() => {});
+      return interaction.reply({ content: `<:emoji_19:1456415151614984426> | ${targetUser} adicionado com sucesso!`, flags: [1 << 6] });
+    }
+    if (interaction.customId === "select_kick_user") {
+      const targetUser = interaction.users.first();
+      await interaction.channel.permissionOverwrites.delete(targetUser.id);
+      await targetUser.send({ content: `<:emoji_19:1456415151614984426> | Você foi removido do ticket **${interaction.channel.name}**.` }).catch(() => {});
+      return interaction.reply({ content: `<:emoji_19:1456415151614984426> | ${targetUser} removido com sucesso!`, flags: [1 << 6] });
+    }
+  }
+
+  if (interaction.isButton()) {
+    if (interaction.customId.startsWith("fb_")) {
+      const parts = interaction.customId.split("_");
+      const rating = parts[1];
+      const guildId = parts[2];
+      
+      const resFeedback = await pool.query('SELECT feedback_channel_id FROM guild_configs WHERE guild_id = $1', [guildId]);
+      const feedbackLogChannelId = resFeedback.rows[0]?.feedback_channel_id;
+
+      if (feedbackLogChannelId) {
+        const guild = client.guilds.cache.get(guildId);
+        if (guild) {
+          const logChannel = guild.channels.cache.get(feedbackLogChannelId);
+          if (logChannel) {
+            const logEmbed = new EmbedBuilder()
+              .setTitle("📊 Novo Feedback")
+              .setColor("Green")
+              .addFields(
+                { name: "Usuário", value: `${interaction.user} (${interaction.user.id})`, inline: false },
+                { name: "Avaliação", value: `⭐ ${rating}/5`, inline: true }
+              )
+              .setTimestamp();
+            logChannel.send({ embeds: [logEmbed] });
+          }
+        }
+      }
+
+      return interaction.update({
+        content: `✅ Obrigado pelo feedback! Você avaliou com ⭐ ${rating}/5`,
+        embeds: [],
+        components: []
+      });
+    }
+
+    const guildConfig = await getGuildConfig(interaction.guildId);
+
+    if (interaction.customId === "open_ticket_btn" || interaction.customId === "amb_select") {
+      const tipo = interaction.isStringSelectMenu() ? interaction.values[0] : "suporte";
+      return createTicket(interaction, tipo);
+    }
+
+    if (interaction.customId === "close_ticket" || interaction.customId === "fechar_ticket") {
+      if (!(await isAuthorized(interaction)) && !(STAFF_ROLE_ID && interaction.member.roles.cache.has(STAFF_ROLE_ID))) {
+        return interaction.reply({ content: "❌ Apenas membros da staff ou o dono do servidor podem fechar tickets.", flags: [1 << 6] });
+      }
+      const messages = await interaction.channel.messages.fetch({ limit: 100 });
+      const transcriptContent = messages.reverse().map(m => `[${m.createdAt.toLocaleString()}] ${m.author.tag}: ${m.content}`).join("\n");
+      const ownerId = interaction.channel.topic;
+      const owner = await interaction.guild.members.fetch(ownerId).catch(() => null);
+      
+      // Salvar transcript no banco para o "site" (link)
+      const transcriptRes = await pool.query(
+        'INSERT INTO transcripts (guild_id, channel_name, content) VALUES ($1, $2, $3) RETURNING id',
+        [interaction.guildId, interaction.channel.name, transcriptContent]
+      );
+      const transcriptId = transcriptRes.rows[0].id;
+      const domain = process.env.REPLIT_DEV_DOMAIN || "localhost:5000";
+      const transcriptUrl = `https://${domain}/transcript/${transcriptId}`;
+
+      // Log de fechamento (Ticket Log)
+      const resLog = await pool.query('SELECT log_channel_id, transcript_log_channel_id FROM guild_configs WHERE guild_id = $1', [interaction.guildId]);
+      const logChannelId = resLog.rows[0]?.log_channel_id;
+      if (logChannelId) {
+        const logChannel = interaction.guild.channels.cache.get(logChannelId);
+        if (logChannel) {
+          const logEmbed = new EmbedBuilder()
+            .setTitle("🔒 Ticket Fechado")
+            .setDescription(`O ticket \`${interaction.channel.name}\` foi encerrado.`)
+            .addFields(
+              { name: "Aberto por", value: owner ? `${owner.user}` : "Desconhecido", inline: true },
+              { name: "Fechado por", value: `${interaction.user}`, inline: true }
+            )
+            .setColor("Red")
+            .setTimestamp();
+          logChannel.send({ embeds: [logEmbed] }).catch(() => {});
+        }
+      }
+
+      // Deletar canal
+      try {
+        await interaction.reply({ content: `🔒 Fechando ticket em 5 segundos...` }).catch(() => {});
+        setTimeout(async () => {
+          try {
+            await interaction.channel.delete();
+          } catch (e) {
+            console.error("Erro ao deletar canal:", e);
+          }
+        }, 5000);
+      } catch (err) {
+        console.error("Erro no fluxo de fechamento:", err);
+      }
+      return;
+    }
+
+    if (interaction.customId === "abrir_novamente") {
+        // Redireciona para abrir o ticket de novo no servidor
+        return interaction.reply({ content: "Para abrir um novo ticket, utilize o canal de suporte no servidor!", flags: [1 << 6] });
+    }
+
+    if (interaction.customId === "sair_ticket") {
+      const ownerId = interaction.channel.topic;
+      if (interaction.user.id !== ownerId) {
+        return interaction.reply({ content: `<:emoji_19:1456415151614984426> | Apenas o dono do ticket pode sair.`, flags: [1 << 6] });
+      }
+      try {
+        await interaction.user.send({ content: `<:emoji_19:1456415151614984426> | Você saiu do seu ticket em **${interaction.guild.name}**.` }).catch(() => {});
+        await interaction.channel.permissionOverwrites.delete(interaction.user.id);
+        const exitEmbed = new EmbedBuilder().setDescription(`<:emoji_19:1456415151614984426> | O usuário ${interaction.user} saiu do ticket.`).setColor("Orange");
+        return interaction.reply({ embeds: [exitEmbed] });
+      } catch (err) {
+        return interaction.reply({ content: "Erro ao processar saída.", flags: [1 << 6] });
+      }
+    }
+
+    if (interaction.customId === "painel_membro") {
+      const ownerId = interaction.channel.topic;
+      if (interaction.user.id !== ownerId) {
+        return interaction.reply({ content: `<:emoji_19:1456415151614984426> | Apenas o dono do ticket pode usar este painel.`, flags: [1 << 6] });
+      }
+      const memberEmbed = new EmbedBuilder()
+        .setTitle("<:emoji_19:1456415151614984426> Painel do Membro")
+        .setDescription("Use as opções abaixo para gerenciar seu ticket.")
+        .setColor("Blue");
+      const row = new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId("notificar_staff").setLabel("Notificar Staff").setStyle(ButtonStyle.Primary).setEmoji("<:emoji_23:1456429223823802409>")
+      );
+      return interaction.reply({ embeds: [memberEmbed], components: [row], flags: [1 << 6] });
+    }
+
+    if (interaction.customId === "notificar_staff") {
+      const staffRole = interaction.guild.roles.cache.get(STAFF_ROLE_ID);
+      if (staffRole) {
+        const staffMembers = staffRole.members;
+        staffMembers.forEach(member => {
+          member.send({ content: `<:emoji_19:1456415151614984426> | Atenção! O ticket **${interaction.channel.name}** precisa de suporte.` }).catch(() => {});
+        });
+      }
+      return interaction.reply({ content: `<:emoji_19:1456415151614984426> | Staff notificada com sucesso!`, flags: [1 << 6] });
+    }
+
+    if (interaction.customId === "painel_staff") {
+      if (!interaction.member.permissions.has(PermissionsBitField.Flags.Administrator) && (STAFF_ROLE_ID && !interaction.member.roles.cache.has(STAFF_ROLE_ID))) {
+        return interaction.reply({ content: `<:emoji_19:1456415151614984426> | Apenas a equipe pode usar este painel.`, flags: [1 << 6] });
+      }
+      const staffEmbed = new EmbedBuilder()
+        .setTitle("<:emoji_19:1456415151614984426> Painel Staff")
+        .setDescription("Gerenciamento avançado de tickets.")
+        .setColor("DarkRed");
+      const row = new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId("chamar_membro").setLabel("Chamar Membro").setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder().setCustomId("add_membro_ticket").setLabel("Adicionar").setStyle(ButtonStyle.Success),
+        new ButtonBuilder().setCustomId("kick_membro_ticket").setLabel("Remover").setStyle(ButtonStyle.Danger)
+      );
+      return interaction.reply({ embeds: [staffEmbed], components: [row], flags: [1 << 6] });
+    }
+
+    if (interaction.customId === "chamar_membro") {
+      const ownerId = interaction.channel.topic;
+      const owner = await interaction.guild.members.fetch(ownerId).catch(() => null);
+      if (owner) {
+        await owner.send({ content: `<:emoji_19:1456415151614984426> | Você está sendo chamado no seu ticket **${interaction.channel.name}**!` }).catch(() => {});
+        return interaction.reply({ content: `<:emoji_19:1456415151614984426> | Membro chamado na DM.`, flags: [1 << 6] });
+      }
+      return interaction.reply({ content: "Dono do ticket não encontrado.", flags: [1 << 6] });
+    }
+
+    if (interaction.customId === "add_membro_ticket") {
+      const select = new UserSelectMenuBuilder().setCustomId("select_add_user").setPlaceholder("Selecione um usuário para adicionar").setMaxValues(1);
+      const row = new ActionRowBuilder().addComponents(select);
+      return interaction.reply({ content: "Quem deseja adicionar?", components: [row], flags: [1 << 6] });
+    }
+
+    if (interaction.customId === "kick_membro_ticket") {
+      const select = new UserSelectMenuBuilder().setCustomId("select_kick_user").setPlaceholder("Selecione um usuário para remover").setMaxValues(1);
+      const row = new ActionRowBuilder().addComponents(select);
+      return interaction.reply({ content: "Quem deseja remover?", components: [row], flags: [1 << 6] });
+    }
+
+    if (interaction.customId === "add_perm") {
+      const select = new UserSelectMenuBuilder().setCustomId("select_add_perm").setPlaceholder("Selecione o usuário para dar permissão máxima").setMaxValues(1);
+      const row = new ActionRowBuilder().addComponents(select);
+      return interaction.reply({ content: "Quem receberá permissão máxima para alterar configurações?", components: [row], flags: [1 << 6] });
+    }
+
+    if (interaction.customId === "remove_perm") {
+      const select = new UserSelectMenuBuilder().setCustomId("select_remove_perm").setPlaceholder("Selecione o usuário para remover permissão").setMaxValues(1);
+      const row = new ActionRowBuilder().addComponents(select);
+      return interaction.reply({ content: "Quem perderá a permissão?", components: [row], flags: [1 << 6] });
+    }
+
+    if (interaction.customId === "list_perm") {
+      const res = await pool.query('SELECT authorized_users FROM guild_configs WHERE guild_id = $1', [interaction.guildId]);
+      const users = res.rows[0]?.authorized_users || [];
+      const list = users.length > 0 ? users.map(id => `<@${id}>`).join("\n") : "Nenhum usuário autorizado além do dono.";
+      const embed = new EmbedBuilder().setTitle("📋 Usuários Autorizados").setDescription(list).setColor("Blue");
+      return interaction.reply({ embeds: [embed], flags: [1 << 6] });
+    }
+
+    if (interaction.customId === "config_log_channel_ticket") {
+      const modal = new ModalBuilder().setCustomId("modal_log_channel_ticket").setTitle("Canal de Logs de Tickets");
+      const input = new TextInputBuilder()
+        .setCustomId("input_log_channel_ticket")
+        .setLabel("ID do Canal de Texto")
+        .setStyle(TextInputStyle.Short)
+        .setRequired(true)
+        .setPlaceholder("Ex: 123456789012345678");
+      modal.addComponents(new ActionRowBuilder().addComponents(input));
+      return interaction.showModal(modal);
+    }
+
+    if (interaction.customId === "config_log_channel_transcript") {
+      const modal = new ModalBuilder().setCustomId("modal_log_channel_transcript").setTitle("Canal de Logs de Transcripts");
+      const input = new TextInputBuilder()
+        .setCustomId("input_log_channel_transcript")
+        .setLabel("ID do Canal de Texto")
+        .setStyle(TextInputStyle.Short)
+        .setRequired(true)
+        .setPlaceholder("Ex: 123456789012345678");
+      modal.addComponents(new ActionRowBuilder().addComponents(input));
+      return interaction.showModal(modal);
+    }
+
+    // IA Toggle
+    if (interaction.customId === "ia_on") {
+      guildConfig.ia.enabled = true;
+      await saveGuildConfig(interaction.guildId, guildConfig);
+      return interaction.reply({ content: `<:emoji_19:1456415151614984426> IA ativada com sucesso.`, flags: [1 << 6] });
+    }
+    if (interaction.customId === "ia_off") {
+      guildConfig.ia.enabled = false;
+      await saveGuildConfig(interaction.guildId, guildConfig);
+      return interaction.reply({ content: `<:emoji_19:1456415151614984426> IA desativada com sucesso.`, flags: [1 << 6] });
+    }
+    if (interaction.customId === "ia_off") {
+      guildConfig.ia.enabled = false;
+      await saveGuildConfig(interaction.guildId, guildConfig);
+      return interaction.reply({ content: `<:emoji_19:1456415151614984426> IA desativada com sucesso.`, flags: [1 << 6] });
+    }
+
+    // Botconfig
+    if (interaction.customId === "edit_bot_name") {
+      const modal = new ModalBuilder().setCustomId("modal_bot_name").setTitle("Mudar Nick do Bot");
+      const input = new TextInputBuilder().setCustomId("input_bot_name").setLabel("Novo Nick no Servidor").setStyle(TextInputStyle.Short).setRequired(true);
+      modal.addComponents(new ActionRowBuilder().addComponents(input));
+      return interaction.showModal(modal);
+    }
+    if (interaction.customId === "edit_bot_avatar") {
+      const modal = new ModalBuilder().setCustomId("modal_bot_avatar").setTitle("Mudar Logo do Bot");
+      const input = new TextInputBuilder().setCustomId("input_bot_avatar").setLabel("URL da Imagem (Direta)").setStyle(TextInputStyle.Short).setRequired(true).setPlaceholder("https://...");
+      modal.addComponents(new ActionRowBuilder().addComponents(input));
+      return interaction.showModal(modal);
+    }
+    if (interaction.customId === "edit_bot_status") {
+      const modal = new ModalBuilder().setCustomId("modal_bot_status").setTitle("Mudar Status do Bot");
+      const input = new TextInputBuilder().setCustomId("input_bot_status").setLabel("Texto do Status (Jogando...)").setStyle(TextInputStyle.Short).setRequired(true);
+      modal.addComponents(new ActionRowBuilder().addComponents(input));
+      return interaction.showModal(modal);
+    }
+
+    // Configamb
+    if (interaction.customId === "edit_close_timer") {
+      const modal = new ModalBuilder().setCustomId("modal_close_timer").setTitle("Tempo de Fechamento");
+      const input = new TextInputBuilder()
+        .setCustomId("input_close_timer")
+        .setLabel("Tempo em segundos")
+        .setStyle(TextInputStyle.Short)
+        .setRequired(true)
+        .setValue(String(guildConfig.ticket?.closeTimer || 5));
+      modal.addComponents(new ActionRowBuilder().addComponents(input));
+      return interaction.showModal(modal);
+    }
+    if (interaction.customId === "edit_feedback_channel") {
+      const modal = new ModalBuilder().setCustomId("modal_feedback_channel").setTitle("Canal de Feedback");
+      const input = new TextInputBuilder()
+        .setCustomId("input_feedback_channel")
+        .setLabel("ID do Canal de Texto")
+        .setStyle(TextInputStyle.Short)
+        .setRequired(true)
+        .setPlaceholder("Ex: 123456789012345678");
+      modal.addComponents(new ActionRowBuilder().addComponents(input));
+      return interaction.showModal(modal);
+    }
+    if (interaction.customId === "edit_service_hours") {
+      const modal = new ModalBuilder().setCustomId("modal_service_hours").setTitle("Horário de Atendimento");
+      const input = new TextInputBuilder()
+        .setCustomId("input_service_hours")
+        .setLabel("Horário (ex: 12:00 às 17:00)")
+        .setStyle(TextInputStyle.Short)
+        .setRequired(true)
+        .setValue(guildConfig.amb.serviceHours || "");
+      modal.addComponents(new ActionRowBuilder().addComponents(input));
+      return interaction.showModal(modal);
+    }
+    if (interaction.customId === "edit_ticket_open_title") {
+      const modal = new ModalBuilder().setCustomId("modal_ticket_open_title").setTitle("Título Ticket Aberto");
+      const input = new TextInputBuilder().setCustomId("input_ticket_open_title").setLabel("Novo Título").setStyle(TextInputStyle.Short).setValue(guildConfig.ticket_open?.title || "");
+      modal.addComponents(new ActionRowBuilder().addComponents(input));
+      return interaction.showModal(modal);
+    }
+    if (interaction.customId === "edit_ticket_open_desc") {
+      const modal = new ModalBuilder().setCustomId("modal_ticket_open_desc").setTitle("Descrição Ticket Aberto");
+      const input = new TextInputBuilder().setCustomId("input_ticket_open_desc").setLabel("Nova Descrição").setStyle(TextInputStyle.Paragraph).setValue(guildConfig.ticket_open?.description || "");
+      modal.addComponents(new ActionRowBuilder().addComponents(input));
+      return interaction.showModal(modal);
+    }
+    if (interaction.customId === "edit_ticket_open_banner") {
+      const modal = new ModalBuilder().setCustomId("modal_ticket_open_banner").setTitle("Banner Ticket Aberto");
+      const input = new TextInputBuilder().setCustomId("input_ticket_open_banner").setLabel("URL da Imagem").setStyle(TextInputStyle.Short).setPlaceholder("https://...");
+      modal.addComponents(new ActionRowBuilder().addComponents(input));
+      return interaction.showModal(modal);
+    }
+    if (interaction.customId === "edit_title") {
+      const modal = new ModalBuilder().setCustomId("modal_title").setTitle("Editar Título");
+      const input = new TextInputBuilder().setCustomId("input_title").setLabel("Novo Título").setStyle(TextInputStyle.Short).setValue(guildConfig.amb.title);
+      modal.addComponents(new ActionRowBuilder().addComponents(input));
+      return interaction.showModal(modal);
+    }
+    if (interaction.customId === "edit_desc") {
+      const modal = new ModalBuilder().setCustomId("modal_desc").setTitle("Editar Descrição");
+      const input = new TextInputBuilder().setCustomId("input_desc").setLabel("Nova Descrição").setStyle(TextInputStyle.Paragraph).setValue(guildConfig.amb.description);
+      modal.addComponents(new ActionRowBuilder().addComponents(input));
+      return interaction.showModal(modal);
+    }
+    if (interaction.customId === "edit_banner") {
+      const modal = new ModalBuilder().setCustomId("modal_banner").setTitle("Editar Banner");
+      const input = new TextInputBuilder().setCustomId("input_banner").setLabel("URL da Imagem").setStyle(TextInputStyle.Short).setPlaceholder("https://...");
+      modal.addComponents(new ActionRowBuilder().addComponents(input));
+      return interaction.showModal(modal);
+    }
+    if (interaction.customId === "edit_color") {
+      const selectColor = new StringSelectMenuBuilder()
+        .setCustomId("select_color")
+        .setPlaceholder("Selecione a cor da embed")
+        .addOptions([
+          { label: "Cinza (Padrão)", value: "Grey" },
+          { label: "Azul", value: "Blue" },
+          { label: "Verde", value: "Green" },
+          { label: "Vermelho", value: "Red" },
+          { label: "Amarelo", value: "Yellow" },
+          { label: "Roxo", value: "Purple" },
+          { label: "Laranja", value: "Orange" }
+        ]);
+      const colorEmbed = new EmbedBuilder().setDescription("Escolha uma cor abaixo:").setColor("Grey");
+      return interaction.reply({ embeds: [colorEmbed], components: [new ActionRowBuilder().addComponents(selectColor)], flags: [1 << 6] });
+    }
+    if (interaction.customId === "assumir_ticket") {
+      if (!(await isAuthorized(interaction)) && !(STAFF_ROLE_ID && interaction.member.roles.cache.has(STAFF_ROLE_ID))) {
+        return interaction.reply({ content: "❌ Apenas membros da staff podem assumir tickets.", flags: [1 << 6] });
+      }
+
+      const embed = EmbedBuilder.from(interaction.message.embeds[0]);
+      const currentDesc = embed.data.description || "";
+      
+      // Atualiza a descrição para mostrar quem assumiu
+      const newDesc = currentDesc.replace(/Atendente: .*/, `Atendente: ${interaction.user}`);
+      embed.setDescription(newDesc);
+
+      // Remove o botão de assumir e desabilita os outros conforme necessário
+      const rows = interaction.message.components.map(row => {
+        const newRow = ActionRowBuilder.from(row);
+        newRow.components.forEach(comp => {
+          if (comp.data.custom_id === "assumir_ticket") {
+             // Vamos remover o botão de assumir
+          }
+        });
+        // Filtrar o botão de assumir
+        const filteredComponents = row.components.filter(comp => comp.customId !== "assumir_ticket").map(comp => ButtonBuilder.from(comp));
+        return new ActionRowBuilder().addComponents(filteredComponents);
+      });
+
+      await interaction.update({ embeds: [embed], components: rows });
+      return interaction.followUp({ content: `✅ O ticket foi assumido por ${interaction.user}!`, flags: [1 << 6] });
+    }
+
+    if (interaction.customId === "add_option") {
+      const modal = new ModalBuilder().setCustomId("modal_add_option").setTitle("Adicionar Função");
+      const inputLabel = new TextInputBuilder().setCustomId("input_option_label").setLabel("Nome (Ex: Suporte)").setStyle(TextInputStyle.Short).setRequired(true);
+      const inputValue = new TextInputBuilder().setCustomId("input_option_value").setLabel("ID (Ex: suporte)").setStyle(TextInputStyle.Short).setRequired(true);
+      const inputEmoji = new TextInputBuilder().setCustomId("input_option_emoji").setLabel("Emoji (Cole o emoji aqui)").setStyle(TextInputStyle.Short).setRequired(false).setPlaceholder("🎫");
+      modal.addComponents(new ActionRowBuilder().addComponents(inputLabel), new ActionRowBuilder().addComponents(inputValue), new ActionRowBuilder().addComponents(inputEmoji));
+      return interaction.showModal(modal);
+    }
+    if (interaction.customId === "remove_option_panel") {
+      if (guildConfig.amb.options.length === 0) {
+        const warnEmbed = new EmbedBuilder().setDescription("⚠️ Nenhuma opção para remover.").setColor("Orange");
+        return interaction.reply({ embeds: [warnEmbed], flags: [1 << 6] });
+      }
+      const selectRemove = new StringSelectMenuBuilder()
+        .setCustomId("select_remove_option")
+        .setPlaceholder("Selecione qual opção deseja remover")
+        .addOptions(guildConfig.amb.options.map(o => ({ label: o.label, value: o.value, emoji: o.emoji })));
+      
+      const removeEmbed = new EmbedBuilder().setDescription("🗑️ Selecione a opção para remover:").setColor("Red");
+      return interaction.update({ embeds: [removeEmbed], components: [new ActionRowBuilder().addComponents(selectRemove)] });
+    }
+    if (interaction.customId === "toggle_mode") {
+      guildConfig.ticket.mode = guildConfig.ticket.mode === "button" ? "select" : "button";
+      await saveGuildConfig(interaction.guildId, guildConfig);
+      return sendConfigPanel(interaction, true);
+    }
+    if (interaction.customId === "open_ticket_btn") {
+      return createTicket(interaction, "Geral");
+    }
+    if (interaction.customId === "dono_validacao_server") {
+      const MEU_ID = "1194815894027771905";
+      if (interaction.user.id !== MEU_ID) return;
+
+      const guilds = client.guilds.cache;
+
+      if (guilds.size === 0) return interaction.reply({ content: "❌ O bot não está em nenhum servidor.", flags: [1 << 6] });
+
+      const embed = new EmbedBuilder()
+        .setTitle("✅ Validar Servidor")
+        .setDescription("Clique no botão do servidor que deseja validar.")
+        .setColor("Green");
+
+      const rows = [];
+      let currentRow = new ActionRowBuilder();
+      let count = 0;
+      for (const [id, guild] of guilds) {
+        if (count >= 25) break;
+        if (count > 0 && count % 5 === 0) { rows.push(currentRow); currentRow = new ActionRowBuilder(); }
+        currentRow.addComponents(new ButtonBuilder().setCustomId(`dono_validar_btn_${id}`).setLabel(guild.name.slice(0, 30)).setStyle(ButtonStyle.Success));
+        count++;
+      }
+      rows.push(currentRow);
+      return interaction.reply({ embeds: [embed], components: rows, flags: [1 << 6] });
+    }
+
+    if (interaction.customId === "dono_reativar_server") {
+      const MEU_ID = "1194815894027771905";
+      if (interaction.user.id !== MEU_ID) return;
+
+      const guilds = client.guilds.cache;
+
+      if (guilds.size === 0) return interaction.reply({ content: "❌ O bot não está em nenhum servidor.", flags: [1 << 6] });
+
+      const embed = new EmbedBuilder()
+        .setTitle("🔄 Reativar Servidor")
+        .setDescription("Clique no botão do servidor que deseja reativar.")
+        .setColor("Blue");
+
+      const rows = [];
+      let currentRow = new ActionRowBuilder();
+      let count = 0;
+      for (const [id, guild] of guilds) {
+        if (count >= 25) break;
+        if (count > 0 && count % 5 === 0) { rows.push(currentRow); currentRow = new ActionRowBuilder(); }
+        currentRow.addComponents(new ButtonBuilder().setCustomId(`dono_validar_btn_${id}`).setLabel(guild.name.slice(0, 30)).setStyle(ButtonStyle.Primary));
+        count++;
+      }
+      rows.push(currentRow);
+      return interaction.reply({ embeds: [embed], components: rows, flags: [1 << 6] });
+    }
+
+    if (interaction.customId === "dono_pausar_bot") {
+      const MEU_ID = "1194815894027771905";
+      if (interaction.user.id !== MEU_ID) return;
+
+      const guilds = client.guilds.cache;
+      const embed = new EmbedBuilder()
+        .setTitle("⏸️ Pausar/Despausar Bot")
+        .setDescription("Clique no botão do servidor para alternar o status de pausa.")
+        .setColor("Grey");
+
+      const rows = [];
+      let currentRow = new ActionRowBuilder();
+      let count = 0;
+      for (const [id, guild] of guilds) {
+        if (count >= 25) break;
+        if (count > 0 && count % 5 === 0) { rows.push(currentRow); currentRow = new ActionRowBuilder(); }
+        currentRow.addComponents(new ButtonBuilder().setCustomId(`dono_pausar_btn_${id}`).setLabel(guild.name.slice(0, 30)).setStyle(ButtonStyle.Secondary));
+        count++;
+      }
+      rows.push(currentRow);
+      return interaction.reply({ embeds: [embed], components: rows, flags: [1 << 6] });
+    }
+
+    if (interaction.customId.startsWith("dono_validar_btn_")) {
+      const guildId = interaction.customId.split("_")[3];
+      const modal = new ModalBuilder().setCustomId(`modal_validar_${guildId}`).setTitle("Definir Validade");
+      const input = new TextInputBuilder().setCustomId("input_validade_dias").setLabel("Dias de validade (Ex: 30)").setStyle(TextInputStyle.Short).setRequired(true);
+      modal.addComponents(new ActionRowBuilder().addComponents(input));
+      return interaction.showModal(modal);
+    }
+
+    if (interaction.customId.startsWith("dono_pausar_btn_")) {
+      const guildId = interaction.customId.split("_")[3];
+      const res = await pool.query("SELECT status FROM guild_configs WHERE guild_id = $1", [guildId]);
+      const currentStatus = res.rows[0]?.status;
+      const newStatus = currentStatus === 'PAUSADO' ? 'ATIVO' : 'PAUSADO';
+      await pool.query('UPDATE guild_configs SET status = $1 WHERE guild_id = $2', [newStatus, guildId]);
+      return interaction.update({ content: `✅ Servidor \`${guildId}\` alterado para: **${newStatus}**`, components: [], embeds: [] });
+    }
+
+    if (interaction.customId === "dono_listar_servers") {
+      const MEU_ID = "1194815894027771905";
+      if (interaction.user.id !== MEU_ID) return;
+
+      const guilds = client.guilds.cache;
+      let desc = `Seu bot está em **${guilds.size}** servidores:\n\n`;
+      let i = 1;
+      
+      const guildConfigs = await pool.query("SELECT guild_id, status, expires_at FROM guild_configs");
+      const configMap = new Map(guildConfigs.rows.map(r => [r.guild_id, r]));
+
+      for (const [id, guild] of guilds) {
+        const config = configMap.get(id);
+        let statusText = "❌ NÃO VALIDADO";
+        
+        if (config) {
+          if (config.status === 'ATIVO' && config.expires_at) {
+            const now = new Date();
+            const expires = new Date(config.expires_at);
+            const diffTime = expires - now;
+            const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+            
+            if (diffDays > 0) {
+              statusText = `✅ ATIVO (${diffDays} dias restantes)`;
+            } else {
+              statusText = "⏰ EXPIRADO";
+            }
+          } else if (config.status === 'PAUSADO') {
+            statusText = "⏸️ PAUSADO";
+          } else if (config.status === 'EXPIRADO') {
+            statusText = "⏰ EXPIRADO";
+          }
+        }
+
+        let inviteLink = "Nenhum";
+        try {
+          const channel = guild.channels.cache.find(c => c.type === ChannelType.GuildText && c.permissionsFor(guild.members.me).has(PermissionsBitField.Flags.CreateInstantInvite));
+          if (channel) {
+            const invite = await channel.createInvite({ maxAge: 0, maxUses: 0 });
+            inviteLink = `[Entrar](${invite.url})`;
+          }
+        } catch (e) {}
+
+        desc += `${i}- **${guild.name}**\nID: \`${guild.id}\`\nStatus: **${statusText}**\nLink: ${inviteLink}\n\n`;
+        i++;
+      }
+
+      const embed = new EmbedBuilder()
+        .setTitle("🌐 Lista de Servidores")
+        .setDescription(desc)
+        .setColor("Gold");
+
+      return interaction.reply({ embeds: [embed], flags: [1 << 6] });
+    }
+
+    if (interaction.customId === "dono_despausar_bot") {
+      const MEU_ID = "1194815894027771905";
+      if (interaction.user.id !== MEU_ID) return;
+
+      const guilds = client.guilds.cache;
+      const res = await pool.query("SELECT guild_id FROM guild_configs WHERE status = 'PAUSADO'");
+      const pausedIds = res.rows.map(r => r.guild_id);
+      const pausedGuilds = guilds.filter(g => pausedIds.includes(g.id));
+
+      if (pausedGuilds.size === 0) return interaction.reply({ content: "✅ Nenhum servidor pausado no momento.", flags: [1 << 6] });
+
+      const embed = new EmbedBuilder()
+        .setTitle("▶️ Despausar Bot")
+        .setDescription("Clique no botão do servidor que deseja despausar.")
+        .setColor("Green");
+
+      const rows = [];
+      let currentRow = new ActionRowBuilder();
+      let count = 0;
+      for (const [id, guild] of pausedGuilds) {
+        if (count >= 25) break;
+        if (count > 0 && count % 5 === 0) { rows.push(currentRow); currentRow = new ActionRowBuilder(); }
+        currentRow.addComponents(new ButtonBuilder().setCustomId(`dono_despausar_btn_${id}`).setLabel(guild.name.slice(0, 30)).setStyle(ButtonStyle.Success));
+        count++;
+      }
+      rows.push(currentRow);
+      return interaction.reply({ embeds: [embed], components: rows, flags: [1 << 6] });
+    }
+
+    if (interaction.customId.startsWith("dono_despausar_btn_")) {
+      const guildId = interaction.customId.split("_")[3];
+      await pool.query("UPDATE guild_configs SET status = 'ATIVO' WHERE guild_id = $1", [guildId]);
+      return interaction.update({ content: `✅ Servidor \`${guildId}\` despausado com sucesso!`, components: [], embeds: [] });
+    }
+
+    if (interaction.customId === "dono_mudar_avatar_global") {
+      const MEU_ID = "1194815894027771905";
+      if (interaction.user.id !== MEU_ID) return;
+
+      const modal = new ModalBuilder().setCustomId("modal_dono_avatar_global").setTitle("Mudar Avatar Global");
+      const input = new TextInputBuilder()
+        .setCustomId("input_dono_avatar_global")
+        .setLabel("URL da Imagem")
+        .setStyle(TextInputStyle.Short)
+        .setRequired(true)
+        .setPlaceholder("Insira o link direto da imagem");
+
+      modal.addComponents(new ActionRowBuilder().addComponents(input));
+      return interaction.showModal(modal);
+    }
+
+    if (interaction.customId === "dono_validacao_server") {
+      // Já implementado acima
+    }
+
+    if (interaction.customId.startsWith("modal_validar_")) {
+      const guildId = interaction.customId.split("_")[2];
+      const diasInput = interaction.fields.getTextInputValue("input_validade_dias");
+      const dias = parseInt(diasInput);
+      
+      if (isNaN(dias) || dias <= 0) {
+        return interaction.reply({ content: "❌ Informe um número de dias válido e maior que zero.", flags: [1 << 6] });
+      }
+
+      // Buscar expiração atual
+      const res = await pool.query('SELECT expires_at, status FROM guild_configs WHERE guild_id = $1', [guildId]);
+      let expiresAt = new Date();
+      
+      // Se já estiver ativo e tiver uma data válida no futuro, somar a partir dela
+      if (res.rows.length > 0 && res.rows[0].status === 'ATIVO' && res.rows[0].expires_at) {
+        const currentExpire = new Date(res.rows[0].expires_at);
+        if (currentExpire > expiresAt) {
+          expiresAt = currentExpire;
+        }
+      }
+
+      expiresAt.setDate(expiresAt.getDate() + dias);
+
+      await pool.query('UPDATE guild_configs SET status = $1, expires_at = $2 WHERE guild_id = $3', ['ATIVO', expiresAt, guildId]);
+      
+      const dataFormatada = expiresAt.toLocaleDateString('pt-BR');
+      return interaction.reply({ content: `✅ Servidor validado com sucesso! \n📅 Nova expiração: **${dataFormatada}** (+${dias} dias).`, flags: [1 << 6] });
+    }
+
+    if (interaction.customId === "dono_remover_bot") {
+      const MEU_ID = "1194815894027771905";
+      if (interaction.user.id !== MEU_ID) return;
+
+      const guilds = client.guilds.cache;
+      if (guilds.size === 0) return interaction.reply({ content: "❌ O bot não está em nenhum servidor.", flags: [1 << 6] });
+
+      const embed = new EmbedBuilder()
+        .setTitle("🚪 Remover Bot de Servidor")
+        .setDescription("Clique no botão correspondente ao servidor que deseja remover o bot.")
+        .setColor("Red");
+
+      const rows = [];
+      let currentRow = new ActionRowBuilder();
+      
+      let count = 0;
+      for (const [id, guild] of guilds) {
+        if (count >= 25) break; // Limite do Discord para botões por mensagem (5x5)
+        
+        if (count > 0 && count % 5 === 0) {
+          rows.push(currentRow);
+          currentRow = new ActionRowBuilder();
+        }
+
+        currentRow.addComponents(
+          new ButtonBuilder()
+            .setCustomId(`dono_remover_btn_${id}`)
+            .setLabel(guild.name.slice(0, 30))
+            .setStyle(ButtonStyle.Danger)
+        );
+        count++;
+      }
+      rows.push(currentRow);
+
+      return interaction.reply({ embeds: [embed], components: rows, flags: [1 << 6] });
+    }
+
+    if (interaction.customId.startsWith("dono_remover_btn_")) {
+      const guildId = interaction.customId.split("_")[3];
+      const guild = client.guilds.cache.get(guildId);
+      
+      if (guild) {
+        try {
+          const guildName = guild.name;
+          await guild.leave();
+          return interaction.update({ content: `✅ Saí com sucesso do servidor: **${guildName}** (\`${guildId}\`)`, components: [], embeds: [] });
+        } catch (e) {
+          console.error("Erro ao sair do servidor:", e);
+          return interaction.update({ content: `❌ Erro ao tentar sair do servidor: ${e.message}`, components: [], embeds: [] });
+        }
+      }
+      return interaction.update({ content: "❌ Servidor não encontrado ou o bot já saiu.", components: [], embeds: [] });
+    }
+
+    if (interaction.customId === "dono_reset_bot") {
+      const MEU_ID = "1194815894027771905";
+      if (interaction.user.id !== MEU_ID) return;
+
+      const guilds = client.guilds.cache.map(g => ({ label: g.name, value: g.id }));
+      const row = new ActionRowBuilder().addComponents(
+        new StringSelectMenuBuilder()
+          .setCustomId("dono_select_reset")
+          .setPlaceholder("Selecione o servidor para resetar as configs")
+          .addOptions(guilds.slice(0, 25))
+      );
+      return interaction.reply({ content: "🔄 Selecione o servidor para resetar todas as configurações:", components: [row], flags: [1 << 6] });
+    }
+
+    if (interaction.customId === "dono_select_reset") {
+      const guildId = interaction.values[0];
+      await pool.query('DELETE FROM guild_configs WHERE guild_id = $1', [guildId]);
+      return interaction.update({ content: `✅ Todas as configurações do servidor ID \`${guildId}\` foram resetadas!`, components: [] });
+    }
+
+    if (interaction.customId === "staff_assumir_ticket_btn") {
+      const claimEmbed = new EmbedBuilder()
+        .setDescription(`🙋‍♂️ | O ticket foi assumido por ${interaction.user}.`)
+        .setColor("Green");
+      
+      ticketEstado.set(interaction.channel.id, "STAFF_ATIVO");
+      
+      return interaction.reply({ embeds: [claimEmbed] });
+    }
+
+    if (interaction.customId === "staff_outras_opcoes_btn") {
+      const row = new ActionRowBuilder().addComponents(
+        new StringSelectMenuBuilder()
+          .setCustomId("select_staff_panel")
+          .setPlaceholder("Escolha uma opção")
+          .addOptions([
+            { label: "Chamar membros", value: "chamar_membro", emoji: "📢" },
+            { label: "Expulsar membro", value: "expulsar_membro", emoji: "🚫" },
+            { label: "Adicionar membro", value: "adicionar_membro", emoji: "➕" }
+          ])
+      );
+      return interaction.update({ content: "⚙️ **Outras Opções Staff**", embeds: [], components: [row] });
+    }
+
+    if (interaction.customId === "sair_ticket") {
+      const leaveEmbed = new EmbedBuilder().setDescription("<:emoji_19:1456415151614984426> Você saiu do ticket.").setColor("Orange");
+      try {
+        await interaction.user.send({ embeds: [leaveEmbed] }).catch(() => {});
+        await interaction.channel.permissionOverwrites.delete(interaction.user.id);
+        const logEmbed = new EmbedBuilder().setDescription(`👋 ${interaction.user} saiu do ticket.`).setColor("Grey");
+        await interaction.reply({ embeds: [logEmbed] });
+      } catch (e) {
+        console.error(e);
+        await interaction.reply({ content: "❌ Erro ao processar saída.", flags: [1 << 6] });
+      }
+      return;
+    }
+    if (interaction.customId === "painel_membro") {
+      const ticketOwnerId = interaction.channel.topic || interaction.channel.name.split("-")[1];
+      // Verifica se é o dono ou se tem cargo staff (para não bloquear staff de ver painel membro se quiser)
+      const isOwner = interaction.user.id === ticketOwnerId || interaction.channel.name.includes(interaction.user.username.toLowerCase());
+      
+      if (!isOwner && !interaction.member.permissions.has(PermissionsBitField.Flags.ManageMessages)) {
+        return interaction.reply({ content: "❌ Apenas o dono do ticket pode usar este painel.", flags: [1 << 6] });
+      }
+
+      const row = new ActionRowBuilder().addComponents(
+        new StringSelectMenuBuilder()
+          .setCustomId("select_member_panel")
+          .setPlaceholder("Escolha uma opção")
+          .addOptions([
+            { label: "Notificar Staff", value: "notificar_staff", emoji: "🔔", description: "Envia uma notificação no PV do staff" }
+          ])
+      );
+      return interaction.reply({ content: "📋 **Painel do Membro**", components: [row], flags: [1 << 6] });
+    }
+    if (interaction.customId === "painel_staff") {
+      if (!interaction.member.permissions.has(PermissionsBitField.Flags.ManageMessages)) {
+        return interaction.reply({ content: "❌ Apenas staff pode acessar este painel.", flags: [1 << 6] });
+      }
+
+      const row = new ActionRowBuilder().addComponents(
+        new ButtonBuilder()
+          .setCustomId("staff_assumir_ticket_btn")
+          .setLabel("Assumir Ticket")
+          .setStyle(ButtonStyle.Success)
+          .setEmoji("🙋‍♂️"),
+        new ButtonBuilder()
+          .setCustomId("staff_call_user_btn")
+          .setLabel("Chamar Membro")
+          .setStyle(ButtonStyle.Secondary)
+          .setEmoji("📢"),
+        new ButtonBuilder()
+          .setCustomId("staff_add_user_btn")
+          .setLabel("Adicionar")
+          .setStyle(ButtonStyle.Success)
+          .setEmoji("➕"),
+        new ButtonBuilder()
+          .setCustomId("staff_kick_user_btn")
+          .setLabel("Remover")
+          .setStyle(ButtonStyle.Danger)
+          .setEmoji("🚫")
+      );
+      
+      const panelEmbed = new EmbedBuilder()
+        .setTitle("🛡️ Painel Staff")
+        .setDescription("Gerenciamento avançado de tickets.")
+        .setColor("Blue");
+
+      return interaction.reply({ 
+        embeds: [panelEmbed],
+        components: [row], 
+        flags: [1 << 6] 
+      });
+    }
+
+    if (interaction.customId === "staff_call_user_btn") {
+      const selectUser = new ActionRowBuilder().addComponents(
+        new UserSelectMenuBuilder().setCustomId("staff_call_user").setPlaceholder("Selecione o membro para chamar")
+      );
+      return interaction.reply({ content: "📢 Selecione o membro para chamar no PV:", components: [selectUser], flags: [1 << 6] });
+    }
+
+    if (interaction.customId === "staff_add_user_btn") {
+      const selectUser = new ActionRowBuilder().addComponents(
+        new UserSelectMenuBuilder().setCustomId("staff_add_user").setPlaceholder("Selecione o membro para adicionar")
+      );
+      return interaction.reply({ content: "➕ Selecione o membro para adicionar ao ticket:", components: [selectUser], flags: [1 << 6] });
+    }
+
+    if (interaction.customId === "staff_kick_user_btn") {
+      const selectUser = new ActionRowBuilder().addComponents(
+        new UserSelectMenuBuilder().setCustomId("staff_kick_user").setPlaceholder("Selecione o membro para remover")
+      );
+      return interaction.reply({ content: "🚫 Selecione o membro para remover do ticket:", components: [selectUser], flags: [1 << 6] });
+    }
+    if (interaction.customId === "close_ticket") {
+      const closeTimer = guildConfig.ticket?.closeTimer || 5;
+      const closeEmbed = new EmbedBuilder().setDescription(`🔒 Fechando ticket em ${closeTimer} segundos...`).setColor("Red");
+      await interaction.reply({ embeds: [closeEmbed] });
+      setTimeout(() => interaction.channel.delete().catch(() => {}), closeTimer * 1000);
+    }
+  }
+
+  if (interaction.isModalSubmit()) {
+    const guildConfig = await getGuildConfig(interaction.guildId);
+    if (interaction.customId === "modal_dono_avatar_global") {
+      const newAvatar = interaction.fields.getTextInputValue("input_dono_avatar_global");
+      try {
+        await client.user.setAvatar(newAvatar);
+        return interaction.reply({ content: "🖼️ | Avatar global alterado com sucesso!", flags: [1 << 6] });
+      } catch (e) {
+        console.error(e);
+        return interaction.reply({ content: "❌ | Erro ao alterar o avatar global. Verifique o link.", flags: [1 << 6] });
+      }
+    }
+
+    if (interaction.customId === "modal_feedback_channel") {
+      const channelId = interaction.fields.getTextInputValue("input_feedback_channel");
+      const channel = interaction.guild.channels.cache.get(channelId);
+      if (!channel || channel.type !== ChannelType.GuildText) {
+        return interaction.reply({ content: "❌ ID inválido ou canal não é de texto.", flags: [1 << 6] });
+      }
+      guildConfig.feedback_channel_id = channelId;
+      await saveGuildConfig(interaction.guildId, guildConfig);
+      return interaction.reply({ content: `✅ Canal de feedback configurado para <#${channelId}>!`, flags: [1 << 6] });
+    }
+    if (interaction.customId === "modal_service_hours") {
+      const hours = interaction.fields.getTextInputValue("input_service_hours");
+      guildConfig.amb.serviceHours = hours;
+      await saveGuildConfig(interaction.guildId, guildConfig);
+      return interaction.reply({ content: `✅ Horário de atendimento definido para: ${hours}`, flags: [1 << 6] });
+    }
+    if (interaction.customId === "modal_close_timer") {
+      const timer = parseInt(interaction.fields.getTextInputValue("input_close_timer"));
+      if (isNaN(timer) || timer < 0) return interaction.reply({ content: "❌ Informe um número válido.", flags: [1 << 6] });
+      if (!guildConfig.ticket) guildConfig.ticket = {};
+      guildConfig.ticket.closeTimer = timer;
+      await saveGuildConfig(interaction.guildId, guildConfig);
+      return interaction.reply({ content: `✅ Tempo de fechamento alterado para ${timer} segundos!`, flags: [1 << 6] });
+    }
+    if (interaction.customId === "modal_log_channel_ticket") {
+      const channelId = interaction.fields.getTextInputValue("input_log_channel_ticket");
+      const channel = interaction.guild.channels.cache.get(channelId);
+      if (!channel || channel.type !== ChannelType.GuildText) {
+        return interaction.reply({ content: "❌ ID inválido ou canal não é de texto.", flags: [1 << 6] });
+      }
+      await pool.query('UPDATE guild_configs SET log_channel_id = $1 WHERE guild_id = $2', [channelId, interaction.guildId]);
+      return interaction.reply({ content: `✅ Canal de logs de tickets configurado para <#${channelId}>!`, flags: [1 << 6] });
+    }
+    if (interaction.customId === "modal_log_channel_transcript") {
+      const channelId = interaction.fields.getTextInputValue("input_log_channel_transcript");
+      const channel = interaction.guild.channels.cache.get(channelId);
+      if (!channel || channel.type !== ChannelType.GuildText) {
+        return interaction.reply({ content: "❌ ID inválido ou canal não é de texto.", flags: [1 << 6] });
+      }
+      await pool.query('UPDATE guild_configs SET transcript_log_channel_id = $1 WHERE guild_id = $2', [channelId, interaction.guildId]);
+      return interaction.reply({ content: `✅ Canal de logs de transcripts configurado para <#${channelId}>!`, flags: [1 << 6] });
+    }
+    if (interaction.customId === "modal_bot_name") {
+      const newName = interaction.fields.getTextInputValue("input_bot_name");
+      try {
+        await interaction.guild.members.me.setNickname(newName);
+        return interaction.reply({ content: `<:emoji_19:1456415151614984426> Nickname alterado!`, flags: [1 << 6] });
+      } catch (e) {
+        return interaction.reply({ content: "❌ Erro ao mudar nick.", flags: [1 << 6] });
+      }
+    }
+    if (interaction.customId === "modal_bot_avatar") {
+      try {
+        await client.user.setAvatar(interaction.fields.getTextInputValue("input_bot_avatar"));
+        return interaction.reply({ content: "<:emoji_19:1456415151614984426> Avatar alterado!", flags: [1 << 6] });
+      } catch (e) {
+        return interaction.reply({ content: "❌ Erro ao mudar avatar.", flags: [1 << 6] });
+      }
+    }
+    if (interaction.customId === "modal_bot_status") {
+      client.user.setActivity(interaction.fields.getTextInputValue("input_bot_status"), { type: ActivityType.Playing });
+      return interaction.reply({ content: `<:emoji_19:1456415151614984426> Status alterado!`, flags: [1 << 6] });
+    }
+
+    if (interaction.customId === "modal_ticket_open_title") guildConfig.ticket_open.title = interaction.fields.getTextInputValue("input_ticket_open_title");
+    if (interaction.customId === "modal_ticket_open_desc") guildConfig.ticket_open.description = interaction.fields.getTextInputValue("input_ticket_open_desc");
+    if (interaction.customId === "modal_ticket_open_banner") guildConfig.ticket_open.banner = interaction.fields.getTextInputValue("input_ticket_open_banner");
+
+    if (interaction.customId === "modal_title") guildConfig.amb.title = interaction.fields.getTextInputValue("input_title");
+    if (interaction.customId === "modal_desc") guildConfig.amb.description = interaction.fields.getTextInputValue("input_desc");
+    if (interaction.customId === "modal_banner") guildConfig.amb.banner = interaction.fields.getTextInputValue("input_banner");
+    if (interaction.customId === "modal_add_option") {
+      const label = interaction.fields.getTextInputValue("input_option_label");
+      const value = interaction.fields.getTextInputValue("input_option_value");
+      let emoji = interaction.fields.getTextInputValue("input_option_emoji") || "🎫";
+      const customEmojiMatch = emoji.match(/<a?:.+:(\d+)>/);
+      if (customEmojiMatch) emoji = customEmojiMatch[1];
+      if (!guildConfig.amb.options.find(o => o.value === value)) {
+        guildConfig.amb.options.push({ label, value, emoji });
+      }
+    }
+    await saveGuildConfig(interaction.guildId, guildConfig);
+    if (interaction.customId.startsWith("modal_bot_")) return;
+    return sendConfigPanel(interaction, true);
+  }
+
+  if (interaction.isUserSelectMenu()) {
+    if (interaction.customId === "staff_call_user") {
+      const targetUser = interaction.users.first();
+      const callEmbed = new EmbedBuilder()
+        .setTitle("📢 Chamado da Staff")
+        .setDescription(`Um staff está te chamando no ticket ${interaction.channel}!`)
+        .setColor("Blue");
+      await targetUser.send({ embeds: [callEmbed] }).catch(() => {});
+      return interaction.update({ content: `✅ ${targetUser} foi notificado no PV!`, components: [] });
+    }
+    if (interaction.customId === "staff_kick_user") {
+      const targetUser = interaction.users.first();
+      await interaction.channel.permissionOverwrites.delete(targetUser.id);
+      return interaction.update({ content: `✅ ${targetUser} foi removido do ticket!`, components: [] });
+    }
+    if (interaction.customId === "staff_add_user") {
+      const targetUser = interaction.users.first();
+      await interaction.channel.permissionOverwrites.edit(targetUser.id, {
+        ViewChannel: true,
+        SendMessages: true,
+        AttachFiles: true
+      });
+      return interaction.update({ content: `✅ ${targetUser} foi adicionado ao ticket!`, components: [] });
+    }
+  }
+
+  if (interaction.isStringSelectMenu()) {
+    const guildConfig = await getGuildConfig(interaction.guildId);
+
+    if (interaction.customId === "amb_select") {
+      return createTicket(interaction, interaction.values[0]);
+    }
+
+    if (interaction.customId === "select_color") {
+      guildConfig.amb.color = interaction.values[0];
+      await saveGuildConfig(interaction.guildId, guildConfig);
+      return interaction.update({ content: `<:emoji_19:1456415151614984426> Cor alterada!`, components: [] });
+    }
+    if (interaction.customId === "select_category") {
+      guildConfig.ticket.categoryId = interaction.values[0];
+      await saveGuildConfig(interaction.guildId, guildConfig);
+      const channels = interaction.guild.channels.cache
+        .filter(c => c.parentId === guildConfig.ticket.categoryId && c.type === ChannelType.GuildText)
+        .map(c => ({ label: c.name.slice(0, 100), value: c.id }));
+      if (channels.length === 0) return interaction.update({ content: "⚠️ Sem canais nesta categoria.", components: [] });
+      const row = new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId("select_channel_final").setPlaceholder("2º Passo: Selecione o canal").addOptions(channels.slice(0, 25)));
+      return interaction.update({ content: "<:emoji_19:1456415151614984426> Categoria selecionada! Agora escolha o canal:", components: [row] });
+    }
+    if (interaction.customId === "select_channel_final") {
+      const channel = interaction.guild.channels.cache.get(interaction.values[0]);
+      if (!channel) return interaction.update({ content: "❌ Erro.", components: [] });
+      
+      let description = guildConfig.amb.description;
+      if (guildConfig.amb.serviceHours) {
+        description += `\n\n🕒 **Horário de Atendimento:** ${guildConfig.amb.serviceHours}`;
+      }
+      
+      const embed = new EmbedBuilder().setTitle(guildConfig.amb.title).setDescription(description).setColor(guildConfig.amb.color).setImage(guildConfig.amb.banner);
+      const row = new ActionRowBuilder();
+      if (guildConfig.ticket.mode === "button") {
+        row.addComponents(new ButtonBuilder().setCustomId("open_ticket_btn").setLabel("Abrir Ticket").setStyle(ButtonStyle.Secondary).setEmoji("🎫"));
+      } else {
+        const options = guildConfig.amb.options.length > 0 ? guildConfig.amb.options : [{ label: "Suporte", value: "suporte", emoji: "🎫" }];
+        row.addComponents(new StringSelectMenuBuilder().setCustomId("amb_select").setPlaceholder("Selecione uma opção").addOptions(options));
+      }
+      await channel.send({ embeds: [embed], components: [row] });
+      return interaction.update({ content: `<:emoji_19:1456415151614984426> Mensagem enviada!`, components: [] });
+    }
+    if (interaction.customId === "select_remove_option") {
+      guildConfig.amb.options = guildConfig.amb.options.filter(o => o.value !== interaction.values[0]);
+      await saveGuildConfig(interaction.guildId, guildConfig);
+      return sendConfigPanel(interaction, true);
+    }
+    if (interaction.customId === "select_member_panel") {
+      if (interaction.values[0] === "notificar_staff") {
+        // Encontra staff que interagiu ou o dono do cargo
+        const staffNotifyEmbed = new EmbedBuilder()
+          .setTitle("🔔 Chamado no Ticket")
+          .setDescription(`O usuário ${interaction.user} está solicitando atenção no ticket ${interaction.channel}`)
+          .setColor("Yellow");
+        
+        // Tenta notificar quem assumiu ou o cargo geral
+        const staffToNotify = interaction.channel.members.filter(m => m.permissions.has(PermissionsBitField.Flags.ManageMessages) && !m.user.bot);
+        staffToNotify.forEach(s => s.send({ embeds: [staffNotifyEmbed] }).catch(() => {}));
+        
+        return interaction.update({ content: "✅ Staff notificado no PV!", components: [] });
+      }
+    }
+
+    if (interaction.customId === "select_staff_panel") {
+      const option = interaction.values[0];
+      if (option === "assumir_ticket") {
+        const claimEmbed = new EmbedBuilder()
+          .setDescription(`🙋‍♂️ | O ticket foi assumido por ${interaction.user}.`)
+          .setColor("Green");
+        
+        // Opcional: Impedir que a IA responda após um staff assumir
+        ticketEstado.set(interaction.channel.id, "STAFF_ATIVO");
+        
+        return interaction.update({ content: `✅ Você assumiu este ticket!`, embeds: [claimEmbed], components: [] });
+      }
+      if (option === "chamar_membro") {
+        const selectUser = new ActionRowBuilder().addComponents(
+          new UserSelectMenuBuilder().setCustomId("staff_call_user").setPlaceholder("Selecione o membro para chamar")
+        );
+        return interaction.update({ content: "📢 Selecione o membro para chamar no PV:", components: [selectUser] });
+      }
+      if (option === "expulsar_membro") {
+        const selectUser = new ActionRowBuilder().addComponents(
+          new UserSelectMenuBuilder().setCustomId("staff_kick_user").setPlaceholder("Selecione o membro para expulsar")
+        );
+        return interaction.update({ content: "🚫 Selecione o membro para remover do ticket:", components: [selectUser] });
+      }
+      if (option === "adicionar_membro") {
+        const selectUser = new ActionRowBuilder().addComponents(
+          new UserSelectMenuBuilder().setCustomId("staff_add_user").setPlaceholder("Selecione o membro para adicionar")
+        );
+        return interaction.update({ content: "➕ Selecione o membro para adicionar ao ticket:", components: [selectUser] });
+      }
+    }
+  }
+});
+
+// ================== MESSAGE CREATE ==================
+client.on(Events.MessageCreate, async (message) => {
+  if (message.author.bot) return;
+  if (!message.guild) return;
+
+  const guildConfigDb = await pool.query('SELECT status, expires_at FROM guild_configs WHERE guild_id = $1', [message.guild.id]);
+  let status = guildConfigDb.rows[0]?.status || 'NAO_VALIDADO';
+  const expiresAt = guildConfigDb.rows[0]?.expires_at;
+
+  if (status === 'ATIVO' && expiresAt && new Date() > new Date(expiresAt)) {
+    status = 'EXPIRADO';
+    await pool.query('UPDATE guild_configs SET status = $1 WHERE guild_id = $2', ['EXPIRADO', message.guild.id]);
+  }
+
+  if (status !== 'ATIVO' && message.author.id !== "1194815894027771905") return;
+  
+  const guildConfig = await getGuildConfig(message.guild.id);
+  if (!guildConfig.ia || !guildConfig.ia.enabled) return;
+
+  // 👉 IA REGRAS RESTRITAS:
+  // Se o canal for um ticket (nome contém ticket ou pertence à categoria configurada)
+  const isTicketChannel = message.channel.name.includes("ticket") || 
+                         (guildConfig.ticket.categoryId && message.channel.parentId === guildConfig.ticket.categoryId);
+  
+  if (!isTicketChannel) return;
+
+  // Se staff falar, IA para e marca canal como staff ativo
+  if (message.member.permissions.has(PermissionsBitField.Flags.Administrator) || (STAFF_ROLE_ID && message.member.roles.cache.has(STAFF_ROLE_ID))) {
+    ticketEstado.set(message.channel.id, "STAFF_ATIVO");
+    return;
+  }
+
+  // Se staff já falou no canal, IA não responde mais
+  if (ticketEstado.get(message.channel.id) === "STAFF_ATIVO") return;
+
+  console.log(`[IA] Respondendo no canal ${message.channel.name} para o usuário ${message.author.tag}`);
+  
+  const resposta = await responderIA(message);
+  if (resposta) {
+    const embed = new EmbedBuilder()
+      .setAuthor({ name: client.user.username, iconURL: client.user.displayAvatarURL() })
+      .setDescription(resposta)
+      .setColor("Grey")
+      .setFooter({ text: "Atendimento Automático IA" });
+    await message.channel.send({ embeds: [embed] });
+  }
+});
+
+async function createTicket(interaction, tipo) {
+  const guildConfig = await getGuildConfig(interaction.guildId);
+  if (!guildConfig.ticket.categoryId) {
+    const errorEmbed = new EmbedBuilder()
+      .setDescription("⚠️ Configure a categoria com `/setarticket` primeiro.")
+      .setColor("Red");
+    return interaction.reply({ embeds: [errorEmbed], flags: [1 << 6] });
+  }
+  const existingTicket = interaction.guild.channels.cache.find(c => c.parentId === guildConfig.ticket.categoryId && c.name === `ticket-${interaction.user.username.toLowerCase()}`);
+  if (existingTicket) {
+    const errorEmbed = new EmbedBuilder().setDescription(`VOCÊ JÁ TEM UM TICKET ABERTO <:emoji_13:1455009586879660156> ${existingTicket}`).setColor(guildConfig.amb.color || "Grey");
+    return interaction.reply({ embeds: [errorEmbed], flags: [1 << 6] });
+  }
+  const waitEmbed = new EmbedBuilder().setDescription("CRIANDO TICKET AGUARDE <a:emoji_6:1454935333698277469>").setColor(guildConfig.amb.color || "Grey");
+  await interaction.reply({ embeds: [waitEmbed], flags: [1 << 6] });
+  await new Promise(resolve => setTimeout(resolve, 3000));
+  try {
+    const channel = await interaction.guild.channels.create({
+      name: `ticket-${interaction.user.username}`,
+      type: ChannelType.GuildText,
+      parent: guildConfig.ticket.categoryId,
+      topic: interaction.user.id, // Salva ID do dono no tópico para controle
+      permissionOverwrites: [
+        { id: interaction.guild.id, deny: [PermissionsBitField.Flags.ViewChannel] },
+        { id: interaction.user.id, allow: [PermissionsBitField.Flags.ViewChannel, PermissionsBitField.Flags.SendMessages, PermissionsBitField.Flags.AttachFiles] }
+      ]
+    });
+    // Limpa estado anterior se houver
+    ticketEstado.delete(channel.id);
+
+    const dataHora = new Date().toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo" });
+    const ticketTitle = (guildConfig.ticket_open?.title || "Central de Atendimento — Mídia Applications")
+      .replace(/{user}/g, `${interaction.user}`)
+      .replace(/{user_id}/g, interaction.user.id)
+      .replace(/{data_hora}/g, dataHora);
+      
+    const ticketDesc = (guildConfig.ticket_open?.description || `Olá, {user}! Seja bem-vindo(a) ao suporte da Mídia Applications.\n\n**<:emoji_17:1455018915829645384> Informações do Atendimento**\nUsuário: {user} ({user_id})\nData/Hora: {data_hora}\nAtendente: @Mídia Applications\n\nNossa Inteligência Artificial irá te atendender, por favor seja claro e direto em sua dúvida. Descreva com o máximo detalhes, e descreva as imagens que enviar\nNossa inteligência artificial está em fase de testes!`)
+      .replace(/{user}/g, `${interaction.user}`)
+      .replace(/{user_id}/g, interaction.user.id)
+      .replace(/{data_hora}/g, dataHora);
+
+    const ticketEmbed = new EmbedBuilder()
+      .setTitle(ticketTitle)
+      .setDescription(ticketDesc)
+      .setColor(guildConfig.amb.color || "Grey")
+      .setImage(guildConfig.ticket_open?.banner || guildConfig.amb.banner)
+      .setFooter({ text: `© ${new Date().getFullYear()} Mídia Applications` });
+
+    // Log de abertura
+    const resLog = await pool.query('SELECT log_channel_id FROM guild_configs WHERE guild_id = $1', [interaction.guildId]);
+    const logChannelId = resLog.rows[0]?.log_channel_id;
+    if (logChannelId) {
+      const logChannel = interaction.guild.channels.cache.get(logChannelId);
+      if (logChannel) {
+        const logEmbed = new EmbedBuilder()
+          .setTitle("🎫 Ticket Aberto")
+          .setDescription(`O usuário ${interaction.user} abriu um ticket.`)
+          .addFields(
+            { name: "Canal", value: `${channel}`, inline: true },
+            { name: "Tipo", value: `\`${tipo}\``, inline: true }
+          )
+          .setColor("Green")
+          .setTimestamp();
+        logChannel.send({ embeds: [logEmbed] }).catch(() => {});
+      }
+    }
+
+    const row1 = new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId("sair_ticket").setLabel("Sair").setStyle(ButtonStyle.Secondary).setEmoji("<:emoji_20:1456429041497411594>"),
+      new ButtonBuilder().setCustomId("painel_membro").setLabel("Painel Membro").setStyle(ButtonStyle.Secondary).setEmoji("<:emoji_23:1456429223823802409>")
+    );
+
+    const row2 = new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId("painel_staff").setLabel("Painel Staff").setStyle(ButtonStyle.Secondary).setEmoji("<:emoji_21:1456429080798036174>"),
+      new ButtonBuilder().setCustomId("assumir_ticket").setLabel("Assumir Ticket").setStyle(ButtonStyle.Secondary).setEmoji("<:emoji_10:1455009497511628933>"),
+      new ButtonBuilder().setCustomId("close_ticket").setLabel("Fechar").setStyle(ButtonStyle.Danger).setEmoji("<:emoji_18:1456198159771635762>")
+    );
+
+    await channel.send({ content: `${interaction.user} / <@&${STAFF_ROLE_ID}>`, embeds: [ticketEmbed], components: [row1, row2] });
+    
+    // Envia mensagem de incentivo logo após a embed
+    const adiantarEmbed = new EmbedBuilder()
+      .setDescription(`<:emoji_19:1456415151614984426> | Por favor, adiantar sua dúvida ou o que deseja, assim que um staff estiver online te responderá o mais rápido possível!`)
+      .setColor(guildConfig.amb.color || "Grey");
+    await channel.send({ embeds: [adiantarEmbed] });
+    
+    const ticketUrl = `https://discord.com/channels/${interaction.guild.id}/${channel.id}`;
+    const linkRow = new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setLabel("Ir para o Ticket")
+        .setStyle(ButtonStyle.Link)
+        .setURL(ticketUrl)
+    );
+
+    return interaction.editReply({ 
+      content: `<:emoji_19:1456415151614984426> | Ticket criado com sucesso!`, 
+      embeds: [], 
+      components: [linkRow] 
+    });
+  } catch (error) {
+    console.error(error);
+    const errorEmbed = new EmbedBuilder().setDescription("❌ Erro ao criar o ticket.").setColor("Red");
+    return interaction.editReply({ content: null, embeds: [errorEmbed] });
+  }
+}
+
+client.login(process.env.DISCORD_TOKEN);
